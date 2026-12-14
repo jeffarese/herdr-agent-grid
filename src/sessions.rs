@@ -262,8 +262,10 @@ struct Children {
     codex_roots: Option<Vec<PathBuf>>,
     groups: HashMap<String, HashMap<String, (PathBuf, Cursor)>>,
     metadata: HashMap<PathBuf, (FileStamp, Value)>,
-    headers: HashMap<PathBuf, (FileStamp, Option<Link>)>,
+    headers: HashMap<PathBuf, (FileStamp, Option<Link>, String)>,
     links: HashMap<String, Vec<Link>>,
+    /// Every indexed Codex session id, to its rollout.
+    threads: HashMap<String, PathBuf>,
     stores: Vec<PathBuf>,
     scan_after: Option<Instant>,
 }
@@ -310,18 +312,18 @@ impl Children {
         self.scan_after = Some(Instant::now() + Duration::from_secs(3));
         let mut headers = HashMap::new();
         let mut links: HashMap<String, HashMap<String, Link>> = HashMap::new();
+        let mut threads = HashMap::new();
         for root in stores {
             for path in json_files(&root, usize::MAX) {
                 let Ok(key) = stamp(&path) else {
                     continue;
                 };
-                let link = if let Some((old, link)) = self
+                let (link, id) = if let Some((_, link, id)) = self
                     .headers
                     .get(&path)
-                    .filter(|(old, _)| old.0 == key.0 && old.1 <= key.1)
+                    .filter(|(old, _, _)| old.0 == key.0 && old.1 <= key.1)
                 {
-                    let _ = old;
-                    link.clone()
+                    (link.clone(), id.clone())
                 } else {
                     let r = read_object(&path, MAX_READ, true);
                     let p = &r["payload"];
@@ -335,7 +337,7 @@ impl Children {
                         128,
                     );
                     let id = label(first(&[&p["id"], &p["session_id"]]), 128);
-                    if sub.get("other").is_some()
+                    let link = if sub.get("other").is_some()
                         || parent.is_empty()
                         || id.is_empty()
                         || parent == id
@@ -359,12 +361,13 @@ impl Children {
                             name = id.chars().take(12).collect();
                         }
                         Some(Link {
-                            id,
+                            id: id.clone(),
                             parent,
                             name,
                             path: path.clone(),
                         })
-                    }
+                    };
+                    (link, id)
                 };
                 if let Some(l) = &link {
                     links
@@ -372,10 +375,14 @@ impl Children {
                         .or_default()
                         .insert(l.id.clone(), l.clone());
                 }
-                headers.insert(path, (key, link));
+                if !id.is_empty() {
+                    threads.insert(id.clone(), path.clone());
+                }
+                headers.insert(path, (key, link, id));
             }
         }
         self.headers = headers;
+        self.threads = threads;
         self.links = links
             .into_iter()
             .map(|(p, g)| {
@@ -453,6 +460,12 @@ impl Children {
                 if h.effort.is_empty() {
                     h.effort = label(&meta["effort"], 24);
                 }
+                let path = if path.is_none() && h.provider == "codex" && !h.thread_id.is_empty() {
+                    self.index_codex();
+                    self.threads.get(&h.thread_id).cloned()
+                } else {
+                    path
+                };
                 children.push((id, name, path, h));
             }
         } else {
@@ -491,7 +504,14 @@ impl Children {
         }
         let group = self.groups.entry(a.identity()).or_default();
         let mut unavailable = HashSet::new();
-        for (id, _, path, _) in &children {
+        let kind = |h: &ChildHint| {
+            if h.provider.is_empty() {
+                provider.to_owned()
+            } else {
+                h.provider.clone()
+            }
+        };
+        for (id, _, path, h) in &children {
             if let Some(path) = path {
                 let entry = group.entry(id.clone()).or_insert_with(|| {
                     (path.clone(), {
@@ -507,7 +527,7 @@ impl Children {
                         c
                     });
                 }
-                if entry.1.update_provider(path, provider, rates()).is_err() {
+                if entry.1.update_provider(path, &kind(h), rates()).is_err() {
                     unavailable.insert(id.clone());
                 }
             }
@@ -528,12 +548,13 @@ impl Children {
         let mut result = vec![];
         let child_paths: HashMap<_, _> = children
             .iter()
-            .filter_map(|(id, _, path, _)| {
+            .filter_map(|(id, _, path, h)| {
                 path.as_ref()
-                    .map(|p| (id.clone(), format!("{provider}:{}", p.display())))
+                    .map(|p| (id.clone(), format!("{}:{}", kind(h), p.display())))
             })
             .collect();
         for (id, name, path, mut h) in children {
+            let child_kind = kind(&h);
             let mut descendant_keys = vec![];
             let mut pending = vec![id.clone()];
             let mut seen = HashSet::from([id.clone()]);
@@ -603,8 +624,13 @@ impl Children {
             result.push(Subagent {
                 descendant_keys,
                 session_key: path
-                    .map(|p| format!("{provider}:{}", p.display()))
+                    .map(|p| format!("{child_kind}:{}", p.display()))
                     .unwrap_or_default(),
+                provider: if child_kind == provider {
+                    String::new()
+                } else {
+                    child_kind
+                },
                 id: id.clone(),
                 name: if !h.name.is_empty() {
                     h.name

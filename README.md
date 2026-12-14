@@ -196,7 +196,10 @@ explain the source and partial coverage. Latest-message previews exclude
 reasoning, user prompts, tool output and Claude sidechains.
 
 Claude subagents come from the matched parent's subagent logs; Codex children
-use explicit parent thread IDs. Child costs use the same `~`, `≥` and `—`
+use explicit parent thread IDs. A `codex exec` worker started from a Claude
+session's Bash tool is a Codex subagent card too, finished by its tool result or
+background task notification; it shows tokens and cost when its output names its
+Codex session. Child costs use the same `~`, `≥` and `—`
 labels. Token-based estimates include discovered subagents in card and overview
 costs, with an own/subagent/combined breakdown. Reported parent totals are kept
 separate from child costs because their inclusion is unverified; these totals

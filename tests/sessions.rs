@@ -225,3 +225,177 @@ fn nested_codex_costs_and_transcript_aliases_are_counted_once() {
     // Re-reading cached cursors must not add costs a second time.
     assert_eq!(costs::total(&telemetry.read(&alias)), costs::total(&root));
 }
+
+fn bash(id: &str, at: &str, input: Value) -> Value {
+    json!({"type":"assistant","timestamp":at,"message":{"id":format!("msg-{id}"),"model":"claude-opus-5-5","content":[{"type":"tool_use","id":id,"name":"Bash","input":input}]}})
+}
+fn bash_result(id: &str, at: &str, text: &str, error: bool, result: Value) -> Value {
+    json!({"type":"user","timestamp":at,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":text,"is_error":error}]},"toolUseResult":result})
+}
+
+#[test]
+fn codex_exec_commands_are_recognised_with_model_and_effort() {
+    use herdr_agent_grid::telemetry::codex_exec;
+    let some = |model: &str, effort: &str| Some((model.to_owned(), effort.to_owned()));
+    assert_eq!(codex_exec("codex exec 'Review the diff'"), some("", ""));
+    assert_eq!(
+        codex_exec(
+            "cd /tmp/w && timeout 600 codex -m gpt-6.1-sol exec --json -c model_reasoning_effort=\"high\" - < prompt.md 2>&1 | tail -5"
+        ),
+        some("gpt-6.1-sol", "high")
+    );
+    assert_eq!(
+        codex_exec("FOO=1 npx -y @openai/codex exec --model=gpt-6.1-sol \"fix it\""),
+        some("gpt-6.1-sol", "")
+    );
+    assert_eq!(
+        codex_exec("/opt/bin/codex e --config model=gpt-6.1-sol x"),
+        some("gpt-6.1-sol", "")
+    );
+    for other in [
+        "echo codex exec",
+        "rg 'codex exec' src",
+        "codex 'explain exec'",
+        "codex resume --last",
+        "which codex",
+        "git commit -m 'codex exec'",
+        "ls",
+    ] {
+        assert_eq!(codex_exec(other), None, "{other}");
+    }
+}
+
+#[test]
+fn codex_exec_workers_of_a_claude_session_become_subagent_cards() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude = dir.path().join("claude");
+    let codex = dir.path().join("codex");
+    let id = "22222222-2222-2222-2222-222222222222";
+    let thread = "0199aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee";
+    let parent = claude.join(format!("{id}.jsonl"));
+    write(
+        &codex.join(format!("2026/12/14/rollout-{thread}.jsonl")),
+        &[
+            json!({"type":"session_meta","payload":{"id":thread,"originator":"codex_exec"}}),
+            json!({"type":"turn_context","payload":{"model":"gpt-6.1-sol","effort":"high"}}),
+            json!({"type":"token_usage_record","payload":{"thread_token_usage":{"total_tokens":1100,"input_tokens":1000,"output_tokens":100}}}),
+        ],
+        false,
+    );
+    write(
+        &parent,
+        &[
+            bash(
+                "t-fg",
+                "2026-12-14T10:00:00Z",
+                json!({"command":"codex exec -m gpt-6.1-sol 'Review the diff'","description":"Review the diff"}),
+            ),
+            bash(
+                "t-bg",
+                "2026-12-14T10:00:01Z",
+                json!({"command":"codex exec --json -c model_reasoning_effort=low 'Write tests'","description":"Write tests","run_in_background":true}),
+            ),
+            bash(
+                "t-err",
+                "2026-12-14T10:00:02Z",
+                json!({"command":"codex exec 'Broken run'"}),
+            ),
+            bash(
+                "t-ls",
+                "2026-12-14T10:00:03Z",
+                json!({"command":"ls -la","description":"List files"}),
+            ),
+            bash_result(
+                "t-bg",
+                "2026-12-14T10:00:04Z",
+                "Command running in background with ID: bg42. Output is being written to: /tmp/bg42.output",
+                false,
+                json!({"stdout":"","stderr":"","interrupted":false,"isImage":false,"backgroundTaskId":"bg42"}),
+            ),
+            bash_result(
+                "t-err",
+                "2026-12-14T10:00:05Z",
+                "Error: Exit code 1",
+                true,
+                json!("Error: Exit code 1"),
+            ),
+            bash_result(
+                "t-ls",
+                "2026-12-14T10:00:06Z",
+                "total 0",
+                false,
+                json!({"stdout":"total 0","stderr":"","interrupted":false}),
+            ),
+        ],
+        false,
+    );
+    let mut telemetry = Telemetry::with_roots(HashMap::from([
+        ("claude".into(), vec![claude]),
+        ("codex".into(), vec![codex.clone()]),
+    ]));
+    let a = Agent {
+        pane_id: "p1".into(),
+        kind: "claude".into(),
+        status: "working".into(),
+        session_kind: "id".into(),
+        session_ref: id.into(),
+        ..Default::default()
+    };
+    let cards = |m: &herdr_agent_grid::model::Metrics| -> HashMap<String, herdr_agent_grid::model::Subagent> {
+        m.subagents.iter().map(|c| (c.id.clone(), c.clone())).collect()
+    };
+    let first = cards(&telemetry.read(&a));
+    assert_eq!(first.len(), 3, "only codex exec calls become cards");
+    let fg = &first["t-fg"];
+    assert_eq!(
+        (
+            fg.name.as_str(),
+            fg.status.as_str(),
+            fg.model.as_str(),
+            fg.provider.as_str()
+        ),
+        ("Review the diff", "working", "gpt-6.1-sol", "codex")
+    );
+    assert!(fg.estimated_cost.is_none());
+    let bg = &first["t-bg"];
+    assert_eq!((bg.status.as_str(), bg.effort.as_str()), ("working", "low"));
+    let err = &first["t-err"];
+    assert_eq!(
+        (err.name.as_str(), err.status.as_str()),
+        ("codex exec 'Broken run'", "failed")
+    );
+    assert_eq!(err.duration_s, Some(3.0));
+
+    // The foreground run reports its session id: the card picks up the rollout.
+    write(
+        &parent,
+        &[
+            bash_result(
+                "t-fg",
+                "2026-12-14T10:01:00Z",
+                "",
+                false,
+                json!({"stdout":"Looks good.","stderr":format!("OpenAI Codex\n--------\nmodel: gpt-6.1-sol\nsession id: {thread}\n--------"),"interrupted":false}),
+            ),
+            json!({"type":"user","timestamp":"2026-12-14T10:02:00Z","message":{"role":"user","content":"<task-notification>\n<task-id>bg42</task-id>\n<tool-use-id>t-bg</tool-use-id>\n<status>failed</status>\n<summary>Background command \"Write tests\" failed with exit code 1</summary>\n</task-notification>"}}),
+        ],
+        true,
+    );
+    let m = telemetry.read(&a);
+    let next = cards(&m);
+    assert_eq!(next.len(), 3);
+    let fg = &next["t-fg"];
+    assert_eq!(fg.status, "done");
+    assert_eq!(fg.duration_s, Some(60.0));
+    assert!(fg.estimated_cost.is_some());
+    assert!(fg.session_key.starts_with("codex:"), "{}", fg.session_key);
+    assert_eq!(next["t-bg"].status, "failed");
+    assert_eq!(fg.metrics.as_ref().unwrap().tokens, Some(1100));
+    // The worker's estimate counts towards the parent's combined cost.
+    let total = herdr_agent_grid::costs::children(&m);
+    assert!((total.amount.unwrap() - fg.estimated_cost.unwrap()).abs() < 1e-9);
+    assert!(
+        total.partial,
+        "unpriced workers keep the total a lower bound"
+    );
+}

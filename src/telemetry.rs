@@ -4,7 +4,7 @@ use chrono::DateTime;
 use regex::Regex;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -132,6 +132,9 @@ pub struct Cursor {
     pub finished_message_id: String,
     pub spawn_calls: HashMap<String, ChildHint>,
     pub child_hints: HashMap<String, ChildHint>,
+    /// Background shell task ids of `codex exec` workers, to their tool call ids.
+    shell_tasks: HashMap<String, String>,
+    background_calls: HashSet<String>,
     codex_totals: Option<[f64; 4]>,
     estimate_incomplete: bool,
     pub offset: u64,
@@ -455,6 +458,13 @@ pub struct ChildHint {
     pub status: String,
     pub event_at: Option<f64>,
     pub call_id: String,
+    /// Set for a worker started through the parent's shell (`codex`), whose
+    /// card shows that harness instead of the parent's.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    /// The worker's own session id, when its output reported one.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub thread_id: String,
 }
 impl Default for ChildHint {
     fn default() -> Self {
@@ -468,9 +478,181 @@ impl Default for ChildHint {
             status: "unknown".into(),
             event_at: None,
             call_id: String::new(),
+            provider: String::new(),
+            thread_id: String::new(),
         }
     }
 }
+/// Splits a shell command into words and separators, honouring quotes. Each
+/// separator (`;`, `&`, `|`, newline and parentheses) becomes an empty word.
+fn shell_words(command: &str) -> Vec<String> {
+    let mut words = vec![];
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut quote = None;
+    let mut chars = command.chars();
+    let push = |word: &mut String, quoted: &mut bool, words: &mut Vec<String>| {
+        if !word.is_empty() || *quoted {
+            words.push(std::mem::take(word));
+        }
+        *quoted = false;
+    };
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') => {
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                }
+            }
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                quoted = true;
+            }
+            (None, '\\') => {
+                if let Some(n) = chars.next().filter(|n| *n != '\n') {
+                    word.push(n);
+                }
+            }
+            (None, ';' | '&' | '|' | '\n' | '(' | ')') => {
+                push(&mut word, &mut quoted, &mut words);
+                if words.last().is_none_or(|w| !w.is_empty()) {
+                    words.push(String::new());
+                }
+            }
+            (None, c) if c.is_whitespace() => push(&mut word, &mut quoted, &mut words),
+            (None, c) => word.push(c),
+        }
+    }
+    push(&mut word, &mut quoted, &mut words);
+    words
+}
+
+/// Model and effort of a `codex exec` run in a shell command, or `None` when
+/// the command does not start one. `codex` must be in command position, after
+/// any variable assignments and wrappers such as `env`, `timeout` or `npx`.
+pub fn codex_exec(command: &str) -> Option<(String, String)> {
+    const WRAPPERS: [&str; 12] = [
+        "env",
+        "timeout",
+        "gtimeout",
+        "nohup",
+        "time",
+        "command",
+        "exec",
+        "nice",
+        "npx",
+        "bunx",
+        "caffeinate",
+        "stdbuf",
+    ];
+    const VALUED: [&str; 18] = [
+        "-m",
+        "--model",
+        "-c",
+        "--config",
+        "-p",
+        "--profile",
+        "-C",
+        "--cd",
+        "-s",
+        "--sandbox",
+        "-a",
+        "--ask-for-approval",
+        "-i",
+        "--image",
+        "--add-dir",
+        "--enable",
+        "--disable",
+        "--output-last-message",
+    ];
+    static DURATION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\d+(\.\d+)?[smhd]?$").unwrap());
+    let words = shell_words(command);
+    for segment in words.split(|w| w.is_empty()) {
+        let mut i = 0;
+        let mut wrapped = false;
+        while i < segment.len() {
+            let w = segment[i].as_str();
+            let base = w.rsplit(['/', '\\']).next().unwrap_or(w);
+            let base = base.strip_suffix(".exe").unwrap_or(base);
+            if base == "codex" {
+                break;
+            }
+            let assignment = w.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && k.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+            });
+            if WRAPPERS.contains(&base) {
+                wrapped = true;
+            } else if !(assignment || wrapped && (w.starts_with('-') || DURATION.is_match(w))) {
+                i = segment.len();
+                break;
+            }
+            i += 1;
+        }
+        let Some(rest) = segment.get(i + 1..) else {
+            continue;
+        };
+        let (mut model, mut effort, mut exec) = (String::new(), String::new(), false);
+        let mut j = 0;
+        while j < rest.len() {
+            let w = rest[j].as_str();
+            let (flag, inline) = match w.split_once('=') {
+                Some((f, v)) if f.starts_with("--") => (f, Some(v)),
+                _ => (w, None),
+            };
+            if flag.starts_with('-') && flag.len() > 1 {
+                let value = if inline.is_some() || !VALUED.contains(&flag) {
+                    inline
+                } else {
+                    j += 1;
+                    rest.get(j).map(String::as_str)
+                };
+                let value = value.unwrap_or("");
+                match flag {
+                    "-m" | "--model" => model = line(value, 80),
+                    "-c" | "--config" => {
+                        if let Some((k, v)) = value.split_once('=') {
+                            let v = line(v.trim_matches(['"', '\'']), 80);
+                            match k.trim() {
+                                "model" => model = v,
+                                "model_reasoning_effort" => effort = v.chars().take(24).collect(),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if exec {
+                // The prompt or another positional argument; options may follow.
+            } else if w == "exec" || w == "e" {
+                exec = true;
+            } else {
+                break;
+            }
+            j += 1;
+        }
+        if exec {
+            return Some((model, effort));
+        }
+    }
+    None
+}
+
+/// The session id a `codex exec` run reports: the `session id:` header line,
+/// or the `thread.started` event of `--json` output.
+fn codex_thread(output: &str) -> String {
+    static THREAD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:session id:\s*|"thread_id"\s*:\s*")([0-9A-Za-z][0-9A-Za-z-]{7,63})"#)
+            .unwrap()
+    });
+    THREAD
+        .captures(output)
+        .map(|c| c[1].to_owned())
+        .unwrap_or_default()
+}
+
 pub fn rates() -> &'static HashMap<String, Rates> {
     static RATES: LazyLock<HashMap<String, Rates>> =
         LazyLock::new(|| serde_json::from_str(include_str!("../assets/rates.json")).unwrap());
@@ -745,6 +927,28 @@ impl Cursor {
                     {
                         continue;
                     }
+                    // A background `codex exec` worker is keyed by its tool call.
+                    let shell = self.shell_tasks.get(&id).cloned().or_else(|| {
+                        self.child_hints
+                            .get(&tid)
+                            .is_some_and(|h| h.provider == "codex")
+                            .then(|| tid.clone())
+                    });
+                    if let Some(key) = shell {
+                        if let Some(h) = self.child_hints.get_mut(&key)
+                            && h.finished_at.is_none()
+                        {
+                            h.finished_at = at;
+                            h.status = if status == "completed" {
+                                "done"
+                            } else {
+                                "failed"
+                            }
+                            .into();
+                            h.event_at = at;
+                        }
+                        continue;
+                    }
                     if let Some(h) = self
                         .child_hints
                         .get(&id)
@@ -792,6 +996,34 @@ impl Cursor {
                     if let Some(id) = args["resume"].as_str() {
                         self.child_hints.insert(id.into(), h);
                     }
+                } else if b["type"] == "tool_use"
+                    && b["name"] == "Bash"
+                    && let Some(command) = b["input"]["command"].as_str()
+                    && let Some(id) = b["id"].as_str().filter(|id| !id.is_empty())
+                    && let Some((model, effort)) = codex_exec(command)
+                {
+                    let args = &b["input"];
+                    let mut name = label(&args["description"], 80);
+                    if name.is_empty() {
+                        name = line(command, 80);
+                    }
+                    if args["run_in_background"] == true {
+                        self.background_calls.insert(id.into());
+                    }
+                    self.child_hints.insert(
+                        id.into(),
+                        ChildHint {
+                            name,
+                            model,
+                            effort,
+                            started_at: at,
+                            status: "working".into(),
+                            event_at: at,
+                            call_id: label(&b["id"], 128),
+                            provider: "codex".into(),
+                            ..ChildHint::default()
+                        },
+                    );
                 }
             }
             if self.subagent && msg["stop_reason"] == "end_turn" && recent {
@@ -836,6 +1068,63 @@ impl Cursor {
             .into();
             h.event_at = at;
             self.child_hints.insert(id.into(), h);
+        }
+        if kind == "user" {
+            self.codex_results(r, content, at);
+        }
+    }
+    /// Finishes foreground `codex exec` workers from their Bash results, and
+    /// records the task ids of background ones for their completion notices.
+    fn codex_results(&mut self, r: &Value, content: &[Value], at: Option<f64>) {
+        static BACKGROUND: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"running in background with ID: ([\w-]+)").unwrap());
+        for b in content.iter().filter(|b| b["type"] == "tool_result") {
+            let Some(tid) = b["tool_use_id"].as_str() else {
+                continue;
+            };
+            let Some(h) = self
+                .child_hints
+                .get_mut(tid)
+                .filter(|h| h.provider == "codex" && h.finished_at.is_none())
+            else {
+                continue;
+            };
+            let result = &r["toolUseResult"];
+            let mut output = match &b["content"] {
+                Value::String(s) => s.clone(),
+                Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            for k in ["stdout", "stderr"] {
+                if let Some(s) = result[k].as_str() {
+                    output.push('\n');
+                    output.push_str(s);
+                }
+            }
+            if h.thread_id.is_empty() {
+                h.thread_id = codex_thread(&output);
+            }
+            let failed = b["is_error"] == true || result["interrupted"] == true;
+            let task = result["backgroundTaskId"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| BACKGROUND.captures(&output).map(|c| c[1].to_owned()));
+            if !failed && (task.is_some() || self.background_calls.contains(tid)) {
+                if let Some(task) = task {
+                    self.shell_tasks.insert(task, tid.into());
+                }
+                continue;
+            }
+            h.finished_at = at;
+            h.status = if failed { "failed" } else { "done" }.into();
+            h.duration_s = at
+                .zip(h.started_at)
+                .map(|(end, start)| (end - start).max(0.0));
+            h.event_at = at;
         }
     }
 }

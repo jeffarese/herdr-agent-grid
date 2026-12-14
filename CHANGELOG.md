@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Show `codex exec` workers started from a Claude Code session's Bash tool as
+  Codex subagent cards ([#3](https://github.com/jeffarese/herdr-agent-grid/issues/3)),
+  named by the call's description and with `Model@Effort` from `-m` and
+  `-c model_reasoning_effort`. They finish from the tool result or, for
+  background runs, the task notification. When the output names the Codex
+  session, the card reads its rollout for tokens and estimated cost.
+
 ## 2.1.0 — 2026-10-16
 
 - Support Windows ([#1](https://github.com/jeffarese/herdr-agent-grid/issues/1)):
