@@ -10,7 +10,7 @@
 | Tokens | Codex cumulative usage; Claude cumulative model usage or deduplicated message usage |
 | API cost | Reported session total when available; otherwise an estimate from observed per-model token usage |
 | Latest message | Most recent observed assistant text in the matching session log |
-| Subagents | Claude's exact parent session/subagents directory and spawn metadata; Codex's explicit parent thread IDs |
+| Subagents | Claude's exact parent session/subagents directory and spawn metadata; `codex exec` runs from Claude's Bash tool; Codex's explicit parent thread IDs |
 
 `—` means unavailable. `≥` marks partial token/cost coverage or an observed
 lower bound. Expanded details show how long the dashboard has observed the
@@ -92,12 +92,24 @@ confirmed completion; it continues while no completion has been reported.
 Claude status comes from launch/resume records, explicit assistant `end_turn`
 signals and parent task completion notifications, including notifications queued
 before delivery. Child transcripts also supply nested child completion results.
-Background shell tasks are excluded. Codex status uses explicit task lifecycle
+Other background shell tasks are excluded. Codex status uses explicit task lifecycle
 events. Unknown status is labeled rather than inferred from inactivity; logs
 that omit a completion signal can leave the last observed working state in place.
 Resuming a child clears its completion time; delayed notifications for an earlier
 Claude invocation do not complete a newer run. Inaccessible child logs leave
 unknown fields unavailable without preventing parent status/metrics from loading.
+
+A Claude `Bash` call that runs `codex exec` (also `codex … exec`, `codex e`, or
+behind `env`, `timeout`, `npx` and similar wrappers) is a Codex subagent card.
+Its name is the call's description, or the command; `-m`/`--model` and
+`-c model=…` / `-c model_reasoning_effort=…` give `Model@Effort`. The card works
+from the call, finishes from its tool result (an error or interruption fails it),
+and a `run_in_background` worker finishes from the task notification for its
+shell task. When the run's output reports its session (the `session id:` header
+or `--json`'s `thread_id`), the card reads that Codex rollout for model, tokens
+and estimated cost. Background runs keep their output out of the transcript, so
+their cards show status and time only, and the parent's combined cost stays a
+lower bound.
 
 Claude discovery stays inside the matched parent's subagent directory (including
 descendants stored there). Codex reads bounded metadata headers from session and

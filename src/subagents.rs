@@ -67,16 +67,29 @@ pub fn state(source: &State, parent: &str) -> State {
                 .or_else(|| Some(c.started_at? + c.duration_s?))
                 .filter(|_| matches!(c.status.as_str(), "done" | "failed"));
             if metrics.source.is_empty() {
-                metrics.source = "Subagent transcript".into();
+                metrics.source = if c.provider == "codex" && c.session_key.is_empty() {
+                    "codex exec from the parent's Bash tool".into()
+                } else {
+                    "Subagent transcript".into()
+                };
             }
+            let kind = if c.provider.is_empty() {
+                &a.kind
+            } else {
+                &c.provider
+            };
             out.agents.push(Agent {
                 pane_id: id.clone(),
-                kind: a.kind.clone(),
+                kind: kind.clone(),
                 name: c.name.clone(),
                 title: format!("↳ {owner}"),
                 workspace: a.workspace.clone(),
                 status: status(&c.status).into(),
-                provider: a.provider.clone(),
+                provider: if c.provider.is_empty() {
+                    a.provider.clone()
+                } else {
+                    c.provider.clone()
+                },
                 cwd: a.cwd.clone(),
                 ..Agent::default()
             });
@@ -134,16 +147,32 @@ mod tests {
                             finished_at: Some(70.0),
                             ..Subagent::default()
                         },
+                        Subagent {
+                            id: "toolu-1".into(),
+                            name: "Review the diff".into(),
+                            status: "working".into(),
+                            provider: "codex".into(),
+                            ..Subagent::default()
+                        },
                     ],
                     ..Metrics::default()
                 },
             );
         }
         let all = state(&source, "");
-        assert_eq!(all.agents.len(), 4);
+        assert_eq!(all.agents.len(), 6);
         assert_eq!(all.revision, 3);
         let one = state(&source, "w:2");
-        assert_eq!(one.agents.len(), 2);
+        assert_eq!(one.agents.len(), 3);
+        let worker = &one.agents[2];
+        assert_eq!(
+            (worker.kind.as_str(), worker.provider()),
+            ("codex", "codex")
+        );
+        assert_eq!(
+            one.metrics[&worker.pane_id].source,
+            "codex exec from the parent's Bash tool"
+        );
         let card = &one.agents[0];
         assert_eq!(card.name, "p1-ts");
         assert_eq!(card.title, "↳ Lead w:2");
@@ -156,7 +185,7 @@ mod tests {
         );
         assert_eq!(one.agents[1].status, "blocked");
         assert_eq!(one.metrics[&one.agents[1].pane_id].ended_at, Some(70.0));
-        assert_eq!(count(&source, "w:1"), 2);
+        assert_eq!(count(&source, "w:1"), 3);
     }
 
     #[test]

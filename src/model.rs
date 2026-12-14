@@ -36,6 +36,10 @@ pub struct Subagent {
     pub session_key: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub descendant_keys: Vec<String>,
+    /// The child's harness when it differs from its parent's, such as a
+    /// `codex exec` worker started from a Claude Code session.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
     pub id: String,
     pub name: String,
     pub model: String,
