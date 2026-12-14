@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.2.0 — 2026-12-14
 
 - Show `codex exec` workers started from a Claude Code session's Bash tool as
   Codex subagent cards ([#3](https://github.com/jeffarese/herdr-agent-grid/issues/3)),
