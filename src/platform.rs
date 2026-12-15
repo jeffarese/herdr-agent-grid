@@ -40,6 +40,22 @@ pub fn herdr_config() -> PathBuf {
     home().join(".config").join("herdr").join("config.toml")
 }
 
+/// Where the grid keeps its own state: `HERDR_AGENT_GRID_STATE_DIR`, or
+/// `herdr-agent-grid` in `XDG_STATE_HOME` (`~/.local/state`), or in
+/// `%LOCALAPPDATA%` on Windows.
+pub fn state_dir() -> PathBuf {
+    if let Some(dir) = var("HERDR_AGENT_GRID_STATE_DIR") {
+        return dir.into();
+    }
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        var("XDG_STATE_HOME").map(PathBuf::from)
+    };
+    base.unwrap_or_else(|| home().join(".local").join("state"))
+        .join("herdr-agent-grid")
+}
+
 /// Per-user and system font directories.
 pub fn font_dirs() -> Vec<PathBuf> {
     let home = home();

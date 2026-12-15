@@ -13,7 +13,7 @@ pub fn main(args: Vec<String>) -> Result<()> {
     }
     if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
         println!(
-            "Herdr Agent Grid {VERSION}\n\nUsage: herdr-agent-grid [OPTIONS]\n       herdr-agent-grid install [--config PATH] [--open]\n       herdr-agent-grid open\n\n  --demo             Six synthetic agents\n  --render           Plain-text frame\n  --subagents        Subagent cards (with --render)\n  --list             Agents as JSON\n  --doctor           Check the Herdr connection\n  --icons MODE       auto, font, unicode, ascii\n  --no-motion        Still phase indicators\n  --width N          Render width (1–1000, default 160)\n  --height N         Render height (1–300, default 44)\n  --version          Print version\n\nKeys: arrows/hjkl, Tab, / filter, z details, s subagents, a this/all agents, PgUp/PgDn children, Enter focus, r refresh, q close"
+            "Herdr Agent Grid {VERSION}\n\nUsage: herdr-agent-grid [OPTIONS]\n       herdr-agent-grid install [--config PATH] [--open] [--claude-hook] [--claude-config DIR]\n       herdr-agent-grid open\n       herdr-agent-grid claude-hook install [--claude-config DIR]\n\n  --demo             Six synthetic agents\n  --render           Plain-text frame\n  --subagents        Subagent cards (with --render)\n  --list             Agents as JSON\n  --doctor           Check the Herdr connection\n  --icons MODE       auto, font, unicode, ascii\n  --no-motion        Still phase indicators\n  --width N          Render width (1–1000, default 160)\n  --height N         Render height (1–300, default 44)\n  --version          Print version\n  --claude-hook      (install) Add the Claude Code hook that links claude runs to the Codex session that started them\n\nKeys: arrows/hjkl, Tab, / filter, z details, s subagents, a this/all agents, PgUp/PgDn children, Enter focus, r refresh, q close"
         );
         return Ok(());
     }
@@ -22,6 +22,9 @@ pub fn main(args: Vec<String>) -> Result<()> {
     }
     if args.first().is_some_and(|a| a == "open") {
         return open(&args[1..]);
+    }
+    if args.first().is_some_and(|a| a == "claude-hook") {
+        return claude_hook(&args[1..]);
     }
     let (mut demo, mut render, mut list, mut doctor, mut motion) = (
         false,
@@ -141,6 +144,28 @@ pub fn main(args: Vec<String>) -> Result<()> {
         return Err("Needs a terminal; use the herdr-agent-grid.open plugin action".into());
     }
     app::run(client, if demo { Some(state) } else { None }, motion, icons)
+}
+/// `claude-hook`: the Claude Code SessionStart hook itself, or with `install`,
+/// adding it to Claude Code's settings.
+fn claude_hook(args: &[String]) -> Result<()> {
+    let Some((first, rest)) = args.split_first() else {
+        crate::hook::run();
+        return Ok(());
+    };
+    if first != "install" {
+        return Err(format!("Unknown claude-hook argument: {first}"));
+    }
+    let mut dirs = vec![];
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--claude-config" => dirs.push(crate::sessions::expand(
+                it.next().ok_or("Missing Claude config folder")?,
+            )),
+            _ => return Err(format!("Unknown claude-hook argument: {a}")),
+        }
+    }
+    crate::install::claude_hook(&dirs)
 }
 /// Plugin action: open the grid popup through the running Herdr, without a shell.
 fn open(args: &[String]) -> Result<()> {

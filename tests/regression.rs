@@ -1,5 +1,5 @@
 use herdr_agent_grid::{
-    install::config_with_shortcut,
+    install::{config_with_shortcut, hook_command, settings_with_hook},
     model::*,
     telemetry::{Cursor, estimate, rates},
     view::View,
@@ -101,6 +101,68 @@ fn configuration_preserves_comments_bindings_and_idempotency() {
         assert!(config_with_shortcut(text).unwrap_err().contains("already"));
     }
     assert!(config_with_shortcut("not valid toml [").is_err());
+}
+
+#[test]
+fn claude_hook_settings_keep_other_settings_and_update_in_place() {
+    let command = hook_command(std::path::Path::new("/opt/it's/bin/herdr-agent-grid"));
+    if cfg!(windows) {
+        assert_eq!(command, "\"/opt/it's/bin/herdr-agent-grid\" claude-hook");
+    } else {
+        assert_eq!(command, r"'/opt/it'\''s/bin/herdr-agent-grid' claude-hook");
+    }
+    let before = r#"{
+  "model": "opus",
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "bash herdr-agent-state.sh session"}]}
+    ],
+    "Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]
+  },
+  "env": {"A": "1"}
+}"#;
+    let after = settings_with_hook(before, &command).unwrap().unwrap();
+    let v: Value = serde_json::from_str(&after).unwrap();
+    // Every other setting keeps its value and its place.
+    assert_eq!(
+        v.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["model", "hooks", "env"]
+    );
+    assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "say done");
+    let start = v["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(start.len(), 2);
+    assert_eq!(
+        start[0]["hooks"][0]["command"],
+        "bash herdr-agent-state.sh session"
+    );
+    assert_eq!(start[1]["hooks"][0]["command"], command.as_str());
+    assert!(after.ends_with("}\n"));
+    // Idempotent, and a moved installation updates the same entry.
+    assert_eq!(settings_with_hook(&after, &command).unwrap(), None);
+    let moved = settings_with_hook(&after, "'/new/herdr-agent-grid' claude-hook")
+        .unwrap()
+        .unwrap();
+    let v: Value = serde_json::from_str(&moved).unwrap();
+    assert_eq!(v["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        v["hooks"]["SessionStart"][1]["hooks"][0]["command"],
+        "'/new/herdr-agent-grid' claude-hook"
+    );
+    // Missing or empty settings get just the hook.
+    let fresh: Value =
+        serde_json::from_str(&settings_with_hook("", &command).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        fresh,
+        json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": command, "timeout": 10}]}]}})
+    );
+    for bad in [
+        "[]",
+        "{\"hooks\": []}",
+        "{\"hooks\": {\"SessionStart\": {}}}",
+        "{",
+    ] {
+        assert!(settings_with_hook(bad, &command).is_err(), "{bad}");
+    }
 }
 
 #[test]
