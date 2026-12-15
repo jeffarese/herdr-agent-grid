@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Show `claude` runs started from a Codex session, such as `claude -p`
+  reviewers, as Claude subagent cards of that session
+  ([#5](https://github.com/jeffarese/herdr-agent-grid/issues/5)). An optional
+  Claude Code SessionStart hook, added with `install --claude-hook` or
+  `herdr-agent-grid claude-hook install`, records the Codex thread that
+  started each run (`CODEX_THREAD_ID`). The card reads the run's own
+  transcript for status, model, tokens and cost, and is named by its prompt.
+- `codex exec --help` and other help lookups no longer get a worker card, and
+  a `codex exec` call that Claude Code's permission check denies, or that you
+  reject, gets none either.
+
 ## 2.2.0 — 2026-12-14
 
 - Show `codex exec` workers started from a Claude Code session's Bash tool as

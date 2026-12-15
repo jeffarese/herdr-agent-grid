@@ -92,6 +92,15 @@ The installer links the plugin, backs up your configuration, adds **Cmd+G**,
 idempotent. Existing `herdr-grid.open` bindings migrate to
 `herdr-agent-grid.open`, preserving your custom keys and comments.
 
+To see `claude` runs that a Codex session starts (such as `claude -p`
+reviewers) as its subagent cards, add `--claude-hook`: `./install.sh --claude-hook`,
+or `install.ps1 --claude-hook` on Windows. This adds one SessionStart hook to
+Claude Code's `settings.json` in `CLAUDE_CONFIG_DIR` or `~/.claude` (name other
+folders with `--claude-config DIR`), after a backup. In a Claude session that a
+Codex session in Herdr started, the hook records which Codex session that was;
+otherwise it does nothing. For a plugin installed through Herdr, run
+`bin/herdr-agent-grid claude-hook install` in the plugin's folder.
+
 Use `--config /path/to/config.toml` for a custom configuration; the default is
 `~/.config/herdr/config.toml`, or `%APPDATA%\herdr\config.toml` on Windows. For an
 existing source installation, run `git pull --ff-only && ./install.sh` (or
@@ -117,7 +126,9 @@ For a manual upgrade, change any old shortcut command from `herdr-grid.open`
 to `herdr-agent-grid.open`, then run `herdr server reload-config`.
 
 To remove the plugin, run `herdr plugin unlink herdr-agent-grid`, remove its
-`[[keys.command]]` shortcut block, and reload the configuration.
+`[[keys.command]]` shortcut block, and reload the configuration. Also remove the
+SessionStart hook that runs `herdr-agent-grid claude-hook` from Claude Code's
+`settings.json`, if you added it.
 
 </details>
 
@@ -139,6 +150,7 @@ bin/herdr-agent-grid --demo --icons ascii --no-motion
 | `HERDR_AGENT_GRID_MOTION` | `on` (default), `off` |
 | `HERDR_AGENT_GRID_THEME` | `light` for darker accents on a light terminal |
 | `HERDR_AGENT_GRID_CLAUDE_DIRS` | Additional Claude config roots, separated by `:` (`;` on Windows) |
+| `HERDR_AGENT_GRID_STATE_DIR` | Where the Claude Code hook keeps its links: `~/.local/state/herdr-agent-grid` (`XDG_STATE_HOME`), or `%LOCALAPPDATA%\herdr-agent-grid` on Windows |
 
 Legacy `HERDR_GRID_*` settings remain supported. `font` mode is useful when
 viewing through a terminal with the icon font while the plugin runs remotely.
@@ -199,7 +211,9 @@ Claude subagents come from the matched parent's subagent logs; Codex children
 use explicit parent thread IDs. A `codex exec` worker started from a Claude
 session's Bash tool is a Codex subagent card too, finished by its tool result or
 background task notification; it shows tokens and cost when its output names its
-Codex session. Child costs use the same `~`, `≥` and `—`
+Codex session. With the Claude Code hook installed, a `claude` run that a Codex
+session starts is a Claude subagent card of that session, read from its own
+transcript. Child costs use the same `~`, `≥` and `—`
 labels. Token-based estimates include discovered subagents in card and overview
 costs, with an own/subagent/combined breakdown. Reported parent totals are kept
 separate from child costs because their inclusion is unverified; these totals

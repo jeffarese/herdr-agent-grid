@@ -252,7 +252,14 @@ fn codex_exec_commands_are_recognised_with_model_and_effort() {
         codex_exec("/opt/bin/codex e --config model=gpt-6.1-sol x"),
         some("gpt-6.1-sol", "")
     );
+    assert_eq!(codex_exec("codex exec 'help me'"), some("", ""));
     for other in [
+        "codex exec --help",
+        "codex exec -h",
+        "codex --help exec",
+        "codex exec --version",
+        "codex exec help",
+        "codex exec -m gpt-6.1-sol --help",
         "echo codex exec",
         "rg 'codex exec' src",
         "codex 'explain exec'",
@@ -398,4 +405,296 @@ fn codex_exec_workers_of_a_claude_session_become_subagent_cards() {
         total.partial,
         "unpriced workers keep the total a lower bound"
     );
+}
+
+#[test]
+fn codex_exec_calls_that_claude_code_refused_get_no_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude = dir.path().join("claude");
+    let id = "44444444-4444-4444-4444-444444444444";
+    let parent = claude.join(format!("{id}.jsonl"));
+    let call = |tid: &str| {
+        bash(
+            tid,
+            "2026-12-14T10:00:00Z",
+            json!({"command":"codex exec 'Review'"}),
+        )
+    };
+    write(
+        &parent,
+        &[
+            call("t-auto"),
+            call("t-rule"),
+            call("t-user"),
+            call("t-ran"),
+            bash_result(
+                "t-auto",
+                "2026-12-14T10:00:01Z",
+                "Permission for this action was denied by the Claude Code auto mode classifier. Reason: [Scope]. If you have other tasks that don't depend on this action, continue working on those.",
+                true,
+                json!(
+                    "Error: Permission for this action was denied by the Claude Code auto mode classifier. Reason: [Scope]."
+                ),
+            ),
+            bash_result(
+                "t-rule",
+                "2026-12-14T10:00:01Z",
+                "Permission to use Bash with command codex exec 'Review' has been denied.",
+                true,
+                json!(
+                    "Error: Permission to use Bash with command codex exec 'Review' has been denied."
+                ),
+            ),
+            bash_result(
+                "t-user",
+                "2026-12-14T10:00:01Z",
+                "The user doesn't want to proceed with this tool use. The tool use was rejected.",
+                true,
+                json!("User rejected tool use"),
+            ),
+            bash_result(
+                "t-ran",
+                "2026-12-14T10:00:02Z",
+                "Exit code 1\nPermission to use the model has been denied.",
+                true,
+                json!("Error: Exit code 1\nPermission to use the model has been denied."),
+            ),
+        ],
+        false,
+    );
+    let mut telemetry = Telemetry::with_roots(HashMap::from([("claude".into(), vec![claude])]));
+    let a = Agent {
+        pane_id: "p1".into(),
+        kind: "claude".into(),
+        session_kind: "id".into(),
+        session_ref: id.into(),
+        ..Default::default()
+    };
+    let cards = telemetry.read(&a).subagents;
+    assert_eq!(
+        cards
+            .iter()
+            .map(|c| (c.id.as_str(), c.status.as_str()))
+            .collect::<Vec<_>>(),
+        [("t-ran", "failed")],
+        "a refused call never started a worker"
+    );
+}
+
+fn claude_turn(at: &str, id: &str, stop: Option<&str>) -> Value {
+    json!({"type":"assistant","timestamp":at,"entrypoint":"sdk-cli","effort":"high","message":{"id":id,"model":"claude-opus-5-5","stop_reason":stop,"content":[{"type":"text","text":"Reviewed."}],"usage":{"input_tokens":1000,"output_tokens":100}}})
+}
+
+#[test]
+fn claude_runs_started_from_a_codex_session_become_subagent_cards() {
+    use herdr_agent_grid::{costs, hook, model::State, subagents};
+    let dir = tempfile::tempdir().unwrap();
+    let codex = dir.path().join("codex");
+    let claude = dir.path().join("claude");
+    let links = dir.path().join("links");
+    let thread = "01a278a0-dba6-79f2-9d45-f0fff7f7f98d";
+    let child_thread = "01a278a0-dba6-79f2-9d45-000000000001";
+    let worker = "55555555-5555-5555-5555-555555555555";
+    let nested = "66666666-6666-6666-6666-666666666666";
+    let outside = "77777777-7777-7777-7777-777777777777";
+    let early = "88888888-8888-8888-8888-888888888888";
+    write(
+        &codex.join(format!("rollout-{thread}.jsonl")),
+        &[
+            json!({"type":"session_meta","payload":{"id":thread}}),
+            json!({"type":"turn_context","payload":{"model":"gpt-6.1-sol"}}),
+            json!({"type":"token_usage_record","payload":{"thread_token_usage":{"input_tokens":1000,"output_tokens":100,"total_tokens":1100}}}),
+        ],
+        false,
+    );
+    write(
+        &codex.join(format!("rollout-{child_thread}.jsonl")),
+        &[
+            json!({"type":"session_meta","payload":{"id":child_thread,"parent_thread_id":thread,"agent_nickname":"Helper"}}),
+        ],
+        false,
+    );
+    let transcript = |id: &str| claude.join("projects/-w").join(format!("{id}.jsonl"));
+    write(
+        &transcript(worker),
+        &[
+            json!({"type":"session-owner","sessionId":worker}),
+            json!({"type":"user","timestamp":"2026-12-15T10:00:00Z","entrypoint":"sdk-cli","message":{"role":"user","content":"Review the settings diff\nand list every regression you find"}}),
+            claude_turn("2026-12-15T10:00:05Z", "m1", None),
+        ],
+        false,
+    );
+    write(
+        &transcript(nested),
+        &[
+            json!({"type":"user","timestamp":"2026-12-15T10:01:00Z","message":{"role":"user","content":[{"type":"text","text":"Write the tests"}]}}),
+            claude_turn("2026-12-15T10:01:05Z", "n1", Some("end_turn")),
+        ],
+        false,
+    );
+    let elsewhere = dir.path().join(format!("{outside}.jsonl"));
+    write(
+        &elsewhere,
+        &[claude_turn("2026-12-15T10:00:00Z", "o1", None)],
+        false,
+    );
+    // What the hook records in each run; `early` has no transcript yet.
+    let hook_input = |session: &str, path: &std::path::Path| {
+        json!({"hook_event_name":"SessionStart","session_id":session,"transcript_path":path,"source":"startup"})
+            .to_string()
+    };
+    for (session, from, path, at) in [
+        (worker, thread, transcript(worker), 1.0),
+        (nested, child_thread, transcript(nested), 2.0),
+        (outside, thread, elsewhere, 3.0),
+        (early, thread, transcript(early), 4.0),
+    ] {
+        let env = |k: &str| match k {
+            "HERDR_ENV" => Some("1".to_owned()),
+            "CODEX_THREAD_ID" => Some(from.to_owned()),
+            _ => None,
+        };
+        assert!(hook::record(&hook_input(session, &path), env, &links, at).is_some());
+    }
+    let mut telemetry = Telemetry::with_roots(HashMap::from([
+        ("codex".into(), vec![codex]),
+        ("claude".into(), vec![claude.clone()]),
+        ("claude-workers".into(), vec![links]),
+    ]));
+    let a = Agent {
+        pane_id: "p1".into(),
+        kind: "codex".into(),
+        status: "working".into(),
+        session_kind: "id".into(),
+        session_ref: thread.into(),
+        ..Default::default()
+    };
+    let m = telemetry.read(&a);
+    let by_id: HashMap<_, _> = m.subagents.iter().map(|c| (c.id.as_str(), c)).collect();
+    assert_eq!(
+        by_id.len(),
+        3,
+        "a transcript outside the Claude stores is ignored"
+    );
+    assert!(by_id.contains_key(child_thread));
+    let card = by_id[worker];
+    assert_eq!(
+        (
+            card.name.as_str(),
+            card.provider.as_str(),
+            card.status.as_str(),
+            card.model.as_str(),
+            card.effort.as_str()
+        ),
+        (
+            "Review the settings diff and list every regression you find",
+            "claude",
+            "working",
+            "claude-opus-5-5",
+            "high"
+        )
+    );
+    assert_eq!(card.started_at, Some(1.0));
+    assert!(
+        card.session_key.starts_with("claude:"),
+        "{}",
+        card.session_key
+    );
+    assert!(card.estimated_cost.is_some());
+    let nested_card = by_id[nested];
+    assert_eq!(
+        (nested_card.name.as_str(), nested_card.status.as_str()),
+        ("Write the tests", "done")
+    );
+    // Worker estimates count towards the Codex session's combined cost.
+    let children = costs::children(&m).amount.unwrap();
+    assert!(
+        (children - card.estimated_cost.unwrap() - nested_card.estimated_cost.unwrap()).abs()
+            < 1e-9
+    );
+
+    // The run finishes; the early run's transcript appears.
+    write(
+        &transcript(worker),
+        &[claude_turn("2026-12-15T10:02:00Z", "m2", Some("end_turn"))],
+        true,
+    );
+    write(
+        &transcript(early),
+        &[
+            json!({"type":"user","timestamp":"2026-12-15T10:03:00Z","message":{"role":"user","content":"Check the docs"}}),
+        ],
+        false,
+    );
+    let m = telemetry.read(&a);
+    let by_id: HashMap<_, _> = m.subagents.iter().map(|c| (c.id.as_str(), c)).collect();
+    assert_eq!(by_id.len(), 4);
+    assert_eq!(by_id[worker].status, "done");
+    assert_eq!(by_id[early].name, "Check the docs");
+
+    // Subagent cards show these runs with the Claude harness.
+    let state = State {
+        agents: vec![a.clone()],
+        metrics: HashMap::from([("p1".to_string(), m)]),
+        ..State::default()
+    };
+    let cards = subagents::state(&state, "p1");
+    let shown = cards
+        .agents
+        .iter()
+        .find(|c| c.name == "Write the tests")
+        .unwrap();
+    assert_eq!(
+        (shown.kind.as_str(), shown.provider()),
+        ("claude", "claude")
+    );
+    assert_eq!(
+        cards.metrics[&shown.pane_id].source,
+        "claude run started from the parent's shell"
+    );
+}
+
+#[test]
+fn the_claude_hook_command_records_quietly() {
+    let dir = tempfile::tempdir().unwrap();
+    let thread = "01a278a0-dba6-79f2-9d45-f0fff7f7f98d";
+    let session = "99999999-9999-9999-9999-999999999999";
+    let run = |thread: Option<&str>| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_herdr-agent-grid"));
+        command
+            .arg("claude-hook")
+            .env("HERDR_ENV", "1")
+            .env("HERDR_AGENT_GRID_STATE_DIR", dir.path())
+            .env_remove("CODEX_THREAD_ID")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(t) = thread {
+            command.env("CODEX_THREAD_ID", t);
+        }
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({"hook_event_name":"SessionStart","session_id":session,"transcript_path":"/c/p.jsonl"})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let link = dir
+        .path()
+        .join("claude-workers")
+        .join(thread)
+        .join(format!("{session}.json"));
+    let out = run(None);
+    assert!(out.status.success());
+    assert!(!link.exists());
+    let out = run(Some(thread));
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    assert!(link.exists());
 }

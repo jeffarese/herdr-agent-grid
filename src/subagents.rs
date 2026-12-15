@@ -69,6 +69,8 @@ pub fn state(source: &State, parent: &str) -> State {
             if metrics.source.is_empty() {
                 metrics.source = if c.provider == "codex" && c.session_key.is_empty() {
                     "codex exec from the parent's Bash tool".into()
+                } else if c.provider == "claude" {
+                    "claude run started from the parent's shell".into()
                 } else {
                     "Subagent transcript".into()
                 };

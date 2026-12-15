@@ -1,4 +1,5 @@
 use crate::client::{Result, herdr_bin};
+use serde_json::{Value, json};
 use std::{
     env,
     fs::{self, OpenOptions},
@@ -65,6 +66,103 @@ pub fn config_with_shortcut(text: &str) -> Result<(String, Option<String>)> {
     result.parse::<DocumentMut>().map_err(|e| e.to_string())?;
     Ok((result, Some("Cmd+G, prefix then A, or Ctrl+Alt+G".into())))
 }
+/// Whether a Claude Code hook command runs this grid's `claude-hook`.
+fn is_grid_hook(command: &str) -> bool {
+    command.contains("herdr-agent-grid") && command.trim_end().ends_with(" claude-hook")
+}
+
+/// The hook command for an executable: single quotes for POSIX shells, double
+/// quotes on Windows.
+pub fn hook_command(exe: &Path) -> String {
+    let exe = exe.display().to_string();
+    if cfg!(windows) {
+        format!("\"{exe}\" claude-hook")
+    } else {
+        format!("'{}' claude-hook", exe.replace('\'', r"'\''"))
+    }
+}
+
+/// Claude Code settings with a SessionStart hook that runs `command`, or
+/// `None` when they have it already. A grid hook with another path is updated
+/// in place; every other setting keeps its value and order.
+pub fn settings_with_hook(text: &str, command: &str) -> Result<Option<String>> {
+    let mut doc: Value = if text.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(text).map_err(|e| format!("Invalid Claude settings: {e}"))?
+    };
+    let start = doc
+        .as_object_mut()
+        .ok_or("Claude settings are not a JSON object")?
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("Unsupported Claude hooks format")?
+        .entry("SessionStart")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or("Unsupported SessionStart hooks format")?;
+    let (mut found, mut changed) = (false, false);
+    for hook in start
+        .iter_mut()
+        .filter_map(|group| group.get_mut("hooks").and_then(Value::as_array_mut))
+        .flatten()
+    {
+        if hook
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(is_grid_hook)
+        {
+            found = true;
+            if hook["command"] != command {
+                hook["command"] = command.into();
+                changed = true;
+            }
+        }
+    }
+    if !found {
+        start.push(json!({"hooks": [{"type": "command", "command": command, "timeout": 10}]}));
+        changed = true;
+    }
+    Ok(changed.then(|| serde_json::to_string_pretty(&doc).unwrap() + "\n"))
+}
+
+/// Adds the `claude-hook` SessionStart hook to the settings of each Claude
+/// Code config folder (`CLAUDE_CONFIG_DIR`, or `~/.claude`, when none is
+/// given), so `claude` runs started from Codex become its subagent cards.
+pub fn claude_hook(dirs: &[PathBuf]) -> Result<()> {
+    let exe = env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| e.to_string())?;
+    let command = hook_command(&crate::platform::simplify(exe));
+    let default = [env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .map(|d| crate::sessions::expand(&d))
+        .unwrap_or_else(|| crate::platform::home().join(".claude"))];
+    for dir in if dirs.is_empty() { &default[..] } else { dirs } {
+        let mut path = dir.join("settings.json");
+        // Follow an existing dotfiles symlink to preserve its target.
+        if fs::symlink_metadata(&path).is_ok() {
+            path = crate::platform::simplify(path.canonicalize().map_err(|e| e.to_string())?);
+        }
+        let old = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        match settings_with_hook(&old, &command).map_err(|e| format!("{}: {e}", path.display()))? {
+            Some(new) => {
+                write_config(&path, &old, &new)?;
+                println!("Claude Code hook added to {}.", path.display());
+            }
+            None => println!("Claude Code hook already in {}.", path.display()),
+        }
+    }
+    println!("claude runs started from a Codex session now show as its subagent cards.");
+    Ok(())
+}
+
 fn plugin_root() -> Result<PathBuf> {
     let exe = env::current_exe()
         .map_err(|e| e.to_string())?
@@ -95,12 +193,19 @@ fn invoke(args: &[&str], config: &Path) -> Result<()> {
 }
 pub fn run(args: &[String]) -> Result<()> {
     let mut config = crate::platform::herdr_config();
-    let mut open = false;
+    let (mut open, mut hook, mut claude) = (false, false, vec![]);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config = crate::sessions::expand(it.next().ok_or("Missing config path")?),
             "--open" => open = true,
+            "--claude-hook" => hook = true,
+            "--claude-config" => {
+                claude.push(crate::sessions::expand(
+                    it.next().ok_or("Missing Claude config folder")?,
+                ));
+                hook = true;
+            }
             _ => return Err(format!("Unknown install argument: {a}")),
         }
     }
@@ -137,6 +242,9 @@ pub fn run(args: &[String]) -> Result<()> {
             .map(|s| format!("Open with {s}."))
             .unwrap_or("Existing shortcut preserved.".into())
     );
+    if hook {
+        claude_hook(&claude)?;
+    }
     if open {
         invoke(
             &["plugin", "action", "invoke", "herdr-agent-grid.open"],
@@ -172,9 +280,10 @@ pub fn write_config(path: &Path, old: &str, new: &str) -> Result<()> {
             .and_then(|_| file.sync_all())
             .map_err(|e| e.to_string())?;
         if fs::read_to_string(path).unwrap_or_default() != old {
-            return Err(
-                "Herdr config changed during installation; retry without overwriting it".into(),
-            );
+            return Err(format!(
+                "{} changed during installation; retry without overwriting it",
+                path.display()
+            ));
         }
         if path.exists() {
             let backup = path.with_file_name(format!(

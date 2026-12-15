@@ -10,7 +10,7 @@
 | Tokens | Codex cumulative usage; Claude cumulative model usage or deduplicated message usage |
 | API cost | Reported session total when available; otherwise an estimate from observed per-model token usage |
 | Latest message | Most recent observed assistant text in the matching session log |
-| Subagents | Claude's exact parent session/subagents directory and spawn metadata; `codex exec` runs from Claude's Bash tool; Codex's explicit parent thread IDs |
+| Subagents | Claude's exact parent session/subagents directory and spawn metadata; `codex exec` runs from Claude's Bash tool; Codex's explicit parent thread IDs; `claude` runs a Codex session starts, linked by the Claude Code hook |
 
 `—` means unavailable. `≥` marks partial token/cost coverage or an observed
 lower bound. Expanded details show how long the dashboard has observed the
@@ -109,7 +109,23 @@ shell task. When the run's output reports its session (the `session id:` header
 or `--json`'s `thread_id`), the card reads that Codex rollout for model, tokens
 and estimated cost. Background runs keep their output out of the transcript, so
 their cards show status and time only, and the parent's combined cost stays a
-lower bound.
+lower bound. A help lookup (`codex exec --help`) is not a worker. A call that
+Claude Code's permission check denies, or that you reject, gets no card, since
+Codex never ran.
+
+A `claude` run that a Codex session starts (`claude -p` and other headless runs)
+is a Claude subagent card of that session when the optional Claude Code hook is
+installed (`install --claude-hook`, or `herdr-agent-grid claude-hook install`).
+Codex passes its thread id to the commands it runs as `CODEX_THREAD_ID`. In a
+Claude session that has it, inside Herdr, the SessionStart hook writes a small
+link from that thread to the session id and transcript path, in the grid's state
+folder; it prints nothing and changes nothing else. The Codex card then reads that
+transcript, which must be in a Claude store, for status, model, effort, tokens and
+cost, like other Claude subagents, and names the card after the run's first
+prompt. Runs started by the session's Codex children appear too. Without the hook
+there is no exact link: Codex 0.177 runs shell commands inside JavaScript `exec`
+calls, often defined in one call and run in a later one, so the command text is
+not matched. Links of a Codex session that started no run for 30 days are removed.
 
 Claude discovery stays inside the matched parent's subagent directory (including
 descendants stored there). Codex reads bounded metadata headers from session and

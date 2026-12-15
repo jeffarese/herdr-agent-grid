@@ -117,6 +117,7 @@ pub struct Telemetry {
 }
 impl Telemetry {
     /// Restrict discovery to explicit stores, without changing process environment.
+    /// `claude-workers` names the folders of Claude Code hook links (see [`crate::hook`]).
     pub fn with_roots(stores: HashMap<String, Vec<PathBuf>>) -> Self {
         let stores: HashMap<_, Vec<_>> = stores
             .into_iter()
@@ -125,6 +126,8 @@ impl Telemetry {
         Self {
             children: Children {
                 codex_roots: Some(stores.get("codex").cloned().unwrap_or_default()),
+                claude_roots: Some(stores.get("claude").cloned().unwrap_or_default()),
+                worker_roots: Some(stores.get("claude-workers").cloned().unwrap_or_default()),
                 ..Default::default()
             },
             roots: Some(stores),
@@ -260,6 +263,10 @@ struct Link {
 #[derive(Default)]
 struct Children {
     codex_roots: Option<Vec<PathBuf>>,
+    claude_roots: Option<Vec<PathBuf>>,
+    worker_roots: Option<Vec<PathBuf>>,
+    /// Parsed Claude Code hook links, by file.
+    workers: HashMap<PathBuf, (FileStamp, Option<crate::hook::Link>)>,
     groups: HashMap<String, HashMap<String, (PathBuf, Cursor)>>,
     metadata: HashMap<PathBuf, (FileStamp, Value)>,
     headers: HashMap<PathBuf, (FileStamp, Option<Link>, String)>,
@@ -392,6 +399,60 @@ impl Children {
             })
             .collect();
     }
+    /// Claude Code sessions that the hook linked to a Codex thread, with their
+    /// transcripts, which must be in a Claude store.
+    fn workers(&mut self, thread: &str) -> Vec<(crate::hook::Link, PathBuf)> {
+        let dirs = self
+            .worker_roots
+            .clone()
+            .unwrap_or_else(|| vec![crate::hook::links_dir()]);
+        let mut links = vec![];
+        for dir in dirs {
+            let files = crate::hook::files(&dir, thread);
+            let folder = dir.join(thread);
+            self.workers
+                .retain(|p, _| p.parent() != Some(folder.as_path()) || files.contains(p));
+            for file in files {
+                let Ok(key) = stamp(&file) else {
+                    continue;
+                };
+                let link = match self.workers.get(&file) {
+                    Some((old, link)) if *old == key => link.clone(),
+                    _ => {
+                        let link = crate::hook::parse(&file, thread);
+                        self.workers.insert(file, (key, link.clone()));
+                        link
+                    }
+                };
+                links.extend(link);
+            }
+        }
+        if links.is_empty() {
+            return vec![];
+        }
+        let stores = self.claude_roots.clone().unwrap_or_else(|| roots("claude"));
+        let mut found: Vec<_> = links
+            .into_iter()
+            .filter(|l| {
+                l.transcript
+                    .file_name()
+                    .is_some_and(|n| *n == *format!("{}.jsonl", l.session_id))
+            })
+            .filter_map(|l| {
+                let path = stores
+                    .iter()
+                    .find_map(|root| safe_file(&l.transcript, root))?;
+                Some((l, path))
+            })
+            .collect();
+        found.sort_by(|(a, _), (b, _)| {
+            a.started_at
+                .unwrap_or(0.0)
+                .total_cmp(&b.started_at.unwrap_or(0.0))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        found
+    }
     fn read(&mut self, a: &Agent, path: &Path, parent: &mut Cursor) -> Vec<Subagent> {
         let provider = a.provider();
         if !matches!(provider, "claude" | "codex") {
@@ -501,6 +562,26 @@ impl Children {
                     }
                 }
             }
+            // `claude` runs that this session or its Codex children started.
+            let threads: Vec<_> = std::iter::once(parent.session_id.clone())
+                .chain(children.iter().map(|(id, ..)| id.clone()))
+                .collect();
+            for thread in threads {
+                for (link, path) in self.workers(&thread) {
+                    if seen.insert(link.session_id.clone()) {
+                        children.push((
+                            link.session_id,
+                            String::new(),
+                            Some(path),
+                            ChildHint {
+                                started_at: link.started_at,
+                                provider: "claude".into(),
+                                ..ChildHint::default()
+                            },
+                        ));
+                    }
+                }
+            }
         }
         let group = self.groups.entry(a.identity()).or_default();
         let mut unavailable = HashSet::new();
@@ -600,6 +681,11 @@ impl Children {
                 h = o;
             }
             let cursor = group.get(&id).map(|(_, c)| c);
+            // A `claude` run started from Codex is named by its prompt.
+            let prompt = cursor
+                .filter(|_| h.provider == "claude" && h.name.is_empty())
+                .map(|c| c.prompt.clone())
+                .unwrap_or_default();
             let mut m = cursor.map(|c| c.metrics.clone()).unwrap_or_default();
             if unavailable.contains(&id) {
                 m.cost_partial = true;
@@ -636,6 +722,8 @@ impl Children {
                     h.name
                 } else if !name.is_empty() {
                     name
+                } else if !prompt.is_empty() {
+                    prompt
                 } else {
                     id
                 },

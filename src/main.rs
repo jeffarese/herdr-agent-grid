@@ -4,7 +4,15 @@ fn main() {
     let diagnostic = args.iter().any(|a| {
         matches!(
             a.as_str(),
-            "--doctor" | "--list" | "--render" | "--version" | "--help" | "-h" | "install" | "open"
+            "--doctor"
+                | "--list"
+                | "--render"
+                | "--version"
+                | "--help"
+                | "-h"
+                | "install"
+                | "open"
+                | "claude-hook"
         )
     });
     if let Err(e) = herdr_agent_grid::cli::main(args) {

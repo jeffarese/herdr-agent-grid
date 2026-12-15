@@ -130,6 +130,8 @@ pub struct Cursor {
     pub lifecycle: String,
     pub lifecycle_at: Option<f64>,
     pub finished_message_id: String,
+    /// The session's first prompt, which names a `claude` run started from Codex.
+    pub prompt: String,
     pub spawn_calls: HashMap<String, ChildHint>,
     pub child_hints: HashMap<String, ChildHint>,
     /// Background shell task ids of `codex exec` workers, to their tool call ids.
@@ -302,6 +304,21 @@ impl Cursor {
                 }
             }
             "user" => {
+                if self.prompt.is_empty() && r["isMeta"] != true {
+                    self.prompt = match &msg["content"] {
+                        Value::String(s) => line(s, 80),
+                        Value::Array(blocks) => line(
+                            &blocks
+                                .iter()
+                                .filter(|b| b["type"] == "text")
+                                .filter_map(|b| b["text"].as_str())
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            80,
+                        ),
+                        _ => String::new(),
+                    };
+                }
                 if let Some(content) = msg["content"].as_array() {
                     for b in content {
                         if b["type"] == "tool_result" && !self.call_id.is_empty() {
@@ -532,6 +549,7 @@ fn shell_words(command: &str) -> Vec<String> {
 /// Model and effort of a `codex exec` run in a shell command, or `None` when
 /// the command does not start one. `codex` must be in command position, after
 /// any variable assignments and wrappers such as `env`, `timeout` or `npx`.
+/// A help or version lookup (`codex exec --help`) starts no run.
 pub fn codex_exec(command: &str) -> Option<(String, String)> {
     const WRAPPERS: [&str; 12] = [
         "env",
@@ -595,6 +613,7 @@ pub fn codex_exec(command: &str) -> Option<(String, String)> {
             continue;
         };
         let (mut model, mut effort, mut exec) = (String::new(), String::new(), false);
+        let (mut help, mut positional) = (false, false);
         let mut j = 0;
         while j < rest.len() {
             let w = rest[j].as_str();
@@ -611,6 +630,7 @@ pub fn codex_exec(command: &str) -> Option<(String, String)> {
                 };
                 let value = value.unwrap_or("");
                 match flag {
+                    "-h" | "--help" | "-V" | "--version" => help = true,
                     "-m" | "--model" => model = line(value, 80),
                     "-c" | "--config" => {
                         if let Some((k, v)) = value.split_once('=') {
@@ -626,6 +646,8 @@ pub fn codex_exec(command: &str) -> Option<(String, String)> {
                 }
             } else if exec {
                 // The prompt or another positional argument; options may follow.
+                help |= !positional && w == "help";
+                positional = true;
             } else if w == "exec" || w == "e" {
                 exec = true;
             } else {
@@ -633,7 +655,7 @@ pub fn codex_exec(command: &str) -> Option<(String, String)> {
             }
             j += 1;
         }
-        if exec {
+        if exec && !help {
             return Some((model, effort));
         }
     }
@@ -1075,20 +1097,25 @@ impl Cursor {
     }
     /// Finishes foreground `codex exec` workers from their Bash results, and
     /// records the task ids of background ones for their completion notices.
+    /// A call that Claude Code refused never started a worker, so it is dropped.
     fn codex_results(&mut self, r: &Value, content: &[Value], at: Option<f64>) {
         static BACKGROUND: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"running in background with ID: ([\w-]+)").unwrap());
+        static REFUSED: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?s)^(?:Error: )?(?:Permission to use \w+ .*has been denied|Permission for this action (?:was|has been) denied|The user doesn't want to proceed with this tool use|User rejected tool use)")
+                .unwrap()
+        });
         for b in content.iter().filter(|b| b["type"] == "tool_result") {
             let Some(tid) = b["tool_use_id"].as_str() else {
                 continue;
             };
-            let Some(h) = self
+            if !self
                 .child_hints
-                .get_mut(tid)
-                .filter(|h| h.provider == "codex" && h.finished_at.is_none())
-            else {
+                .get(tid)
+                .is_some_and(|h| h.provider == "codex" && h.finished_at.is_none())
+            {
                 continue;
-            };
+            }
             let result = &r["toolUseResult"];
             let mut output = match &b["content"] {
                 Value::String(s) => s.clone(),
@@ -1098,6 +1125,18 @@ impl Cursor {
                     .collect::<Vec<_>>()
                     .join("\n"),
                 _ => String::new(),
+            };
+            if b["is_error"] == true
+                && [output.as_str(), result.as_str().unwrap_or("")]
+                    .iter()
+                    .any(|s| REFUSED.is_match(s.trim_start()))
+            {
+                self.child_hints.remove(tid);
+                self.background_calls.remove(tid);
+                continue;
+            }
+            let Some(h) = self.child_hints.get_mut(tid) else {
+                continue;
             };
             for k in ["stdout", "stderr"] {
                 if let Some(s) = result[k].as_str() {
