@@ -1,6 +1,6 @@
 # Release process
 
-Production version: **2.2.0**, in `Cargo.toml` and `herdr-plugin.toml`.
+Production version: **2.3.0**, in `Cargo.toml` and `herdr-plugin.toml`.
 
 1. Run the complete Rust checks:
    ```sh

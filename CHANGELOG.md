@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.3.0 — 2026-12-15
 
 - Show `claude` runs started from a Codex session, such as `claude -p`
   reviewers, as Claude subagent cards of that session
